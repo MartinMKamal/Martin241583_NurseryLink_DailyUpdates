@@ -177,4 +177,71 @@ router.get('/api/updates/:id/edits', auth, teacher, v.params({ id: { type: 'uuid
   res.json({ items: edits });
 }));
 
+// ---------- F3: missing updates checklist ----------
+router.get('/api/classes/:classId/updates/missing', auth, teacher,
+  v.params({ classId: { type: 'uuid', required: true } }), v.query({ date: { type: 'date' } }),
+  wrap(async (req, res) => {
+    const classId = req.params.classId;
+    await assertClassAccess(req, classId, { teacherOnly: true });
+    const date = req.query.date || dates.cairoToday();
+    const fromS3 = await peers.expectedAttendance(req, classId, date);
+    if (fromS3 && fromS3.open === false) return res.json({ date, open: false, reason: fromS3.reason, expected: 0, recorded: 0, completion: 100, missing: [], absent: [] });
+    let expected;
+    let absent = [];
+    let absenceSource = 'S3';
+    if (fromS3) {
+      expected = fromS3.expected;
+      absent = fromS3.absent;
+    } else {
+      absenceSource = 'fallback';
+      expected = (await db.many('SELECT id AS "childId", name FROM children WHERE class_id = $1 ORDER BY name', [classId]));
+    }
+    const recordedRows = await db.many('SELECT child_id, status FROM daily_updates WHERE class_id = $1 AND update_date = $2', [classId, date]);
+    const result = rules.completion(expected, recordedRows.map((r) => r.child_id));
+    res.json({
+      date, open: true, ...result, drafts: recordedRows.filter((r) => r.status === 'Draft').length, absent, absenceSource,
+    });
+  }));
+
+// ---------- Other: parent timeline and weekly summary ----------
+router.get('/api/children/:childId/updates', auth,
+  v.params({ childId: { type: 'uuid', required: true } }), v.query({ from: { type: 'date' }, to: { type: 'date' } }),
+  wrap(async (req, res) => {
+    await assertChildAccess(req, req.params.childId);
+    const to = req.query.to || dates.cairoToday();
+    const from = req.query.from || dates.addDays(to, -6);
+    if (from > to) throw badRequest('VALIDATION_FAILED', 'from must be on or before to.', [{ field: 'from', issue: 'must be on or before to' }]);
+    if (dates.diffDays(from, to) > 31) throw badRequest('RANGE_TOO_LONG', 'The date range can be at most 31 days.');
+    const onlyPublished = req.user.role === 'parent';
+    const rows = await db.many(
+      `${SELECT_UPDATE} WHERE child_id = $1 AND update_date BETWEEN $2 AND $3 ${onlyPublished ? "AND status = 'Published'" : ''} ORDER BY update_date DESC`,
+      [req.params.childId, from, to],
+    );
+    res.json({ from, to, items: await Promise.all(rows.map(toApi)) });
+  }));
+
+router.get('/api/children/:childId/updates/summary', auth,
+  v.params({ childId: { type: 'uuid', required: true } }), v.query({ week: { type: 'week' } }),
+  wrap(async (req, res) => {
+    await assertChildAccess(req, req.params.childId);
+    let range;
+    let week = req.query.week;
+    if (week) range = dates.isoWeekRange(week);
+    else {
+      const today = dates.cairoToday();
+      const wd = dates.weekday(today) || 7; // Monday = 1 ... Sunday = 7
+      const monday = dates.addDays(today, 1 - wd);
+      range = { from: monday, to: dates.addDays(monday, 6) };
+      week = null;
+    }
+    const rows = await db.many(
+      `SELECT update_date, meals, nap_start, nap_end, mood FROM daily_updates
+        WHERE child_id = $1 AND status = 'Published' AND update_date BETWEEN $2 AND $3`, [req.params.childId, range.from, range.to],
+    );
+    const summary = rules.weeklySummary(rows.map((r) => ({
+      date: r.update_date, meals: r.meals, napStart: r.nap_start && r.nap_start.slice(0, 5), napEnd: r.nap_end && r.nap_end.slice(0, 5), mood: r.mood,
+    })));
+    res.json({ week, from: range.from, to: range.to, ...summary });
+  }));
+
 module.exports = router;
