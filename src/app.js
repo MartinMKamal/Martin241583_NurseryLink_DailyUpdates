@@ -11,6 +11,7 @@ function buildApp() {
   base(app);
   app.use(require('./routes/auth'));
   app.use(require('./routes/children'));
+  app.use(require('./routes/updates'));
   app.use(notFound());
   app.use(errorHandler());
   return app;
