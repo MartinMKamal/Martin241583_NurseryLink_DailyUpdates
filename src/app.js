@@ -9,6 +9,7 @@ const { base, notFound, errorHandler } = require('./lib/web');
 function buildApp() {
   const app = express();
   base(app);
+  app.use(require('./routes/auth'));
   app.use(notFound());
   app.use(errorHandler());
   return app;
